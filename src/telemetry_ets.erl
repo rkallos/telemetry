@@ -9,16 +9,7 @@
          delete/2]).
 
 persist(TID) ->
-    Handlers = ets:tab2list(TID),
-    Map = lists:foldl(fun(Handler, Acc) ->
-                              maps:update_with(Handler#handler.event_name,
-                                               fun(L) -> [Handler | L] end,
-                                               [Handler],
-                                               Acc)
-                      end,
-                      #{},
-                      Handlers),
-    {ok, Map}.
+    {ok, telemetry_pt:from_handlers(ets:tab2list(TID))}.
 
 list_for_event(TID, EventName) ->
     try
