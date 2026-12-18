@@ -14,7 +14,8 @@ groups() ->
      list_handlers, list_for_prefix, detach_on_exception,
      no_execute_detached, no_execute_on_prefix, no_execute_on_specific,
      handler_on_multiple_events, remove_all_handler_on_failure,
-     list_handler_on_many, detach_from_all, old_execute, default_metadata,
+     list_handler_on_many, detach_from_all, handlers_on_event_and_its_prefix,
+     detach_keeps_other_handlers, old_execute, default_metadata,
      off_execute, invoke_successful_span_handlers, invoke_exception_span_handlers,
      spans_generate_unique_default_contexts, logs_on_local_function],
 
@@ -318,6 +319,66 @@ detach_from_all(Config) ->
                           ?assertEqual([], telemetry:list_handlers(Event))
                   end, [Event1, Event2, Event3]).
 
+%% handlers attached to an event and to its prefix are each invoked for their own event
+handlers_on_event_and_its_prefix(Config) ->
+    HandlerId = ?config(id, Config),
+    PrefixHandlerId = {HandlerId, prefix},
+    Prefix = [a, test],
+    Event = [a, test, event],
+    HandlerFun = fun ?MODULE:echo_event/4,
+    HandlerConfig = #{send_to => self(), attached_to => Event},
+    PrefixHandlerConfig = #{send_to => self(), attached_to => Prefix},
+    telemetry:attach(HandlerId, Event, HandlerFun, HandlerConfig),
+    telemetry:attach(PrefixHandlerId, Prefix, HandlerFun, PrefixHandlerConfig),
+
+    try
+        telemetry:execute(Prefix, #{}, #{}),
+        ?assertEqual([{Prefix, PrefixHandlerConfig}], received_events()),
+
+        telemetry:execute(Event, #{}, #{}),
+        ?assertEqual([{Event, HandlerConfig}], received_events()),
+
+        ?assertEqual(lists:sort([HandlerId, PrefixHandlerId]),
+                     lists:sort([Id || #{id := Id} <- telemetry:list_handlers(Prefix)])),
+        ?assertMatch([#{id := HandlerId}], telemetry:list_handlers(Event))
+    after
+        telemetry:detach(PrefixHandlerId)
+    end.
+
+%% detaching a handler leaves the handlers of its prefix and of its sibling attached
+detach_keeps_other_handlers(Config) ->
+    HandlerId = ?config(id, Config),
+    PrefixHandlerId = {HandlerId, prefix},
+    SiblingHandlerId = {HandlerId, sibling},
+    Prefix = [a, test],
+    Event = [a, test, event],
+    Sibling = [a, test, sibling],
+    HandlerFun = fun ?MODULE:echo_event/4,
+    HandlerConfig = #{send_to => self()},
+    telemetry:attach(HandlerId, Event, HandlerFun, HandlerConfig),
+    telemetry:attach(PrefixHandlerId, Prefix, HandlerFun, HandlerConfig),
+    telemetry:attach(SiblingHandlerId, Sibling, HandlerFun, HandlerConfig),
+    ExecuteAll = fun() ->
+                         [telemetry:execute(Name, #{}, #{}) || Name <- [Prefix, Event, Sibling]],
+                         received_events()
+                 end,
+
+    try
+        ok = telemetry:detach(HandlerId),
+        ?assertEqual([{Prefix, HandlerConfig}, {Sibling, HandlerConfig}], ExecuteAll()),
+
+        ok = telemetry:detach(PrefixHandlerId),
+        ?assertEqual([{Sibling, HandlerConfig}], ExecuteAll()),
+        ?assertMatch([#{id := SiblingHandlerId}], telemetry:list_handlers([a])),
+
+        ok = telemetry:detach(SiblingHandlerId),
+        ?assertEqual([], ExecuteAll()),
+        ?assertEqual([], telemetry:list_handlers([a]))
+    after
+        telemetry:detach(PrefixHandlerId),
+        telemetry:detach(SiblingHandlerId)
+    end.
+
 old_execute(Config) ->
     HandlerId = ?config(id, Config),
     Event = [a, first, event],
@@ -523,6 +584,14 @@ off_execute(_Config) ->
     application:stop(telemetry),
     telemetry:execute([event, name], #{}, #{}),
     application:ensure_all_started(telemetry).
+
+received_events() ->
+    receive
+        {event, Event, _Measurements, _Metadata, Config} ->
+            [{Event, Config} | received_events()]
+    after
+        0 -> []
+    end.
 
 echo_event(Event, Measurements, Metadata, #{send_to := Pid} = Config) ->
     Pid ! {event, Event, Measurements, Metadata, Config}.
